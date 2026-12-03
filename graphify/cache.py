@@ -516,6 +516,56 @@ def file_hash(path: Path, root: Path = Path("."), cache_root: "Path | None" = No
     return digest
 
 
+def _read_bytes_long_path(path: Path) -> bytes:
+    """``read_bytes`` that also reaches Windows paths longer than 260 chars."""
+    p_str = os.path.abspath(str(path))
+    if os.name == "nt" and not p_str.startswith("\\\\?\\"):
+        p_str = "\\\\?\\UNC\\" + p_str[2:] if p_str.startswith("\\\\") else "\\\\?\\" + p_str
+    with open(p_str, "rb") as f:
+        return f.read()
+
+
+def ast_cache_dependencies(path: Path) -> list[Path]:
+    """Files besides ``path`` whose content its AST extraction depends on.
+
+    Today only Power Automate flows have any (``metadata.json`` reads its
+    flow's ``definition.json``/``connections.json`` and the environment's
+    ``_connections.json``/``_drive_items.json``). Best-effort: an error here
+    degrades to the plain content key, never breaks extraction.
+    """
+    try:
+        from graphify.extractors.powerautomate import cache_dependencies
+        return list(cache_dependencies(Path(path)))
+    except Exception:
+        return []
+
+
+def ast_cache_key(path: Path, root: Path = Path("."), cache_root: "Path | None" = None) -> str:
+    """Cache key for an AST entry: :func:`file_hash` plus its dependencies.
+
+    A file with no dependencies keeps exactly its :func:`file_hash`, so every
+    existing entry stays valid. A file that reads siblings mixes in each
+    sibling's name and content digest (or a marker when absent), so changing
+    only a sibling is a cache miss instead of a silently stale hit.
+    """
+    h = file_hash(path, root, cache_root=cache_root)
+    deps = ast_cache_dependencies(path)
+    if not deps:
+        return h
+    d = hashlib.sha256(h.encode())
+    for dep in deps:
+        d.update(b"\x00")
+        d.update(dep.name.encode())
+        d.update(b"\x00")
+        try:
+            d.update(hashlib.sha256(_read_bytes_long_path(dep)).digest())
+        except FileNotFoundError:
+            d.update(b"<absent>")
+        except OSError:
+            d.update(b"<unreadable>")
+    return d.hexdigest()
+
+
 def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None" = None) -> int:
     """Word count with the same (size, mtime_ns) stat-fastpath cache as
     :func:`file_hash`, persisted in the shared stat index.
@@ -959,7 +1009,8 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
     global _legacy_semantic_hits, _corrupt_cache_entries
     location = cache_root if cache_root is not None else root
     try:
-        h = file_hash(path, root, cache_root=cache_root)
+        h = (ast_cache_key(path, root, cache_root=cache_root) if kind == "ast"
+             else file_hash(path, root, cache_root=cache_root))
     except OSError:
         return None
     prompt_fp = _resolve_prompt_fp(prompt, prompt_file)
@@ -1078,7 +1129,8 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
         # the entry replays portably under any root (#2257). Strictly after the
         # source_file pass, which owns that field's bare-relative format.
         _relativize_ids_in(on_disk, p, root)
-    h = file_hash(p, root, cache_root=cache_root)
+    h = (ast_cache_key(p, root, cache_root=cache_root) if kind == "ast"
+         else file_hash(p, root, cache_root=cache_root))
     location = cache_root if cache_root is not None else root
     target_dir = cache_dir(location, kind, _resolve_prompt_fp(prompt, prompt_file))
     entry = target_dir / f"{h}.json"

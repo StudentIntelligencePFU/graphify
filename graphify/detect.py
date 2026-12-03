@@ -2220,6 +2220,42 @@ def _mtime_may_hide_a_rewrite(current_mtime: float, stored: dict) -> bool:
     return delta < (_MTIME_COARSE_S if coarse else _MTIME_SUBSECOND_S)
 
 
+def _requeue_dependents(
+    new_files: dict[str, list[str]],
+    unchanged_files: dict[str, list[str]],
+    deleted_files: list[str],
+) -> None:
+    """Move to ``new_files`` every unchanged file whose extraction reads a file
+    that changed or was deleted (in place).
+
+    The incremental gate compares each file against its own manifest entry, so
+    a file that reads siblings — a Power Automate ``metadata.json`` reads its
+    flow's ``definition.json``/``connections.json`` and the environment's
+    ``_connections.json`` — stayed "unchanged" when only a sibling moved, and
+    the graph kept the edges of the old sibling. Dependencies come from
+    :func:`graphify.cache.ast_cache_dependencies`, the same list the AST cache
+    key folds in, so the two can't disagree about what a file depends on.
+    """
+    from graphify.cache import ast_cache_dependencies
+
+    def _norm(p: "str | Path") -> str:
+        return os.path.normcase(os.path.abspath(str(p)))
+
+    changed = {_norm(f) for flist in new_files.values() for f in flist}
+    changed.update(_norm(f) for f in deleted_files)
+    if not changed:
+        return
+    for ftype, flist in unchanged_files.items():
+        keep: list[str] = []
+        for f in flist:
+            deps = ast_cache_dependencies(Path(f))
+            if deps and any(_norm(d) in changed for d in deps):
+                new_files.setdefault(ftype, []).append(f)
+            else:
+                keep.append(f)
+        flist[:] = keep
+
+
 def detect_incremental(
     root: Path,
     manifest_path: str = _MANIFEST_PATH,
@@ -2350,6 +2386,8 @@ def detect_incremental(
         except OSError:
             alive = False
         (excluded_files if alive else deleted_files).append(f)
+
+    _requeue_dependents(new_files, unchanged_files, deleted_files)
 
     new_total = sum(len(v) for v in new_files.values())
     full["incremental"] = True
