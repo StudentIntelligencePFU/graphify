@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 
 from pathlib import Path
-from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
+from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 from graphify.extractors.repo_config import default_catalog_for
 
 # Recovers CREATE FUNCTION/PROCEDURE statements the grammar could not parse
@@ -791,7 +791,13 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     """Extract tables, views, functions, and relationships from .sql files."""
     try:
         if content is None:
-            raw_text = _read_sql_safe(path)
+            # Upstream's reader decodes UTF-16/UTF-32 (BOM) and non-UTF-8 files
+            # instead of mangling them (SSMS "Save as" defaults to UTF-16).
+            # Ours stays as the fallback for paths past MAX_PATH on Windows.
+            try:
+                raw_text = _read_source_text(path)
+            except OSError:
+                raw_text = _read_sql_safe(path)
         elif isinstance(content, bytes):
             raw_text = content.decode("utf-8", errors="replace")
         else:

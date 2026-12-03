@@ -709,7 +709,7 @@ def _patterns_script() -> str:
   });
 
   // Exposed for the subgroup-select script below: let/const inside this
-  // IIFE do NOT cross to another <script> tag (unlike _html_script's
+  // IIFE do NOT cross to another script element (unlike _html_script's
   // top-level const), so window is the only way through.
   window.applyPattern = applyPattern;
   window.__clearActivePattern = function() {
