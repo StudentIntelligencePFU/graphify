@@ -1,9 +1,12 @@
 """Graph analysis: god nodes (most connected), surprising connections (cross-community), suggested questions."""
 from __future__ import annotations
+import math
+import random
+import re
 from pathlib import Path
 import networkx as nx
 
-from graphify.build import edge_data
+from graphify.build import edge_datas
 
 # Builtin/mock names that can appear as annotation-derived nodes in pre-existing
 # graphs. Excluded from god-node ranking so they don't displace real abstractions
@@ -38,9 +41,13 @@ _LANG_FAMILY: dict[str, str] = {
     **{e: "c" for e in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp")},
     **{e: "ruby" for e in (".rb", ".rake")},
     **{e: "swift" for e in (".swift",)},
-    **{e: "dotnet" for e in (".cs",)},
+    **{e: "dotnet" for e in (".cs", ".vb")},
     **{e: "php" for e in (".php",)},
     **{e: "r" for e in (".r",)},
+    **{e: "cobol" for e in (".cbl", ".cob", ".cobol", ".cpy")},
+    **{e: "liquid" for e in (".liquid",)},
+    **{e: "solidity" for e in (".sol",)},
+    **{e: "erlang" for e in (".erl", ".hrl", ".escript")},
 }
 
 
@@ -70,17 +77,21 @@ def _is_file_node(G: nx.Graph, node_id: str) -> bool:
     """
     attrs = G.nodes[node_id]
     label = attrs.get("label", "")
-    if not label:
+    if not isinstance(label, str) or not label:
         return False
     # File-level hub: label matches the actual source filename — bare basename OR
     # the directory-qualified form the #2032 disambiguation pass may assign.
     source_file = attrs.get("source_file", "")
-    if source_file:
+    if isinstance(source_file, str) and source_file:
         from graphify.build import _is_file_node_label
         if _is_file_node_label(label, source_file):
             return True
-    # Method stub: AST extractor labels methods as '.method_name()'
+    # Method stub: AST extractor labels methods as '.method_name()'; C# methods
+    # carry their owner for display ('Owner.method_name()', #4883).
     if label.startswith(".") and label.endswith("()"):
+        return True
+    from graphify.extractors.csharp import bare_csharp_method_label
+    if bare_csharp_method_label(label, source_file) is not None:
         return True
     # Module-level function stub: labeled 'function_name()' - only has a contains edge
     # These are real functions but structurally isolated by definition; not a gap worth flagging
@@ -99,23 +110,42 @@ _JSON_NOISE_LABELS: frozenset[str] = frozenset({
 
 def _is_json_key_node(G: nx.Graph, node_id: str) -> bool:
     attrs = G.nodes[node_id]
-    src = (attrs.get("source_file") or "").lower()
-    if not src.endswith(".json"):
+    raw_src = attrs.get("source_file")
+    if not isinstance(raw_src, str) or not raw_src.lower().endswith(".json"):
         return False
-    label = (attrs.get("label") or "").strip().lower()
-    return label in _JSON_NOISE_LABELS
+    raw_label = attrs.get("label")
+    if not isinstance(raw_label, str):
+        return False
+    return raw_label.strip().lower() in _JSON_NOISE_LABELS
 
 
-def god_nodes(G: nx.Graph, top_n: int = 10) -> list[dict]:
+def god_nodes(G: nx.Graph, top_n: int = 10,
+              exclude_hubs_percentile: float | None = None) -> list[dict]:
     """Return the top_n most-connected real entities - the core abstractions.
 
     File-level hub nodes are excluded: they accumulate import/contains edges
     mechanically and don't represent meaningful architectural abstractions.
+
+    ``exclude_hubs_percentile`` (0-100) suppresses nodes whose degree exceeds
+    that percentile of the graph's degree distribution, using the same
+    threshold computation ``cluster()`` applies (#3205) - so the one setting
+    suppresses utility hubs in the ranking AND in community resolution,
+    instead of only the latter. ``None`` keeps the historical ranking.
     """
+    if top_n <= 0:
+        return []
     degree = dict(G.degree())
+    hub_threshold: float | None = None
+    if exclude_hubs_percentile is not None:
+        degrees = sorted(degree.values())
+        if degrees:
+            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            hub_threshold = degrees[idx]
     sorted_nodes = sorted(degree.items(), key=lambda x: x[1], reverse=True)
     result = []
     for node_id, deg in sorted_nodes:
+        if hub_threshold is not None and deg > hub_threshold:
+            continue
         if _is_file_node(G, node_id) or _is_concept_node(G, node_id) or _is_json_key_node(G, node_id):
             continue
         if G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS:
@@ -148,6 +178,8 @@ def surprising_connections(
     Concept nodes (empty source_file, or injected semantic annotations) are excluded
     from surprising connections because they are intentional, not discovered.
     """
+    if top_n <= 0:
+        return []
     # Identify unique source files (ignore empty/null source_file)
     source_files = {
         data.get("source_file", "")
@@ -173,12 +205,26 @@ def _is_concept_node(G: nx.Graph, node_id: str) -> bool:
     """
     data = G.nodes[node_id]
     source = data.get("source_file", "")
-    if not source:
+    if not isinstance(source, str) or not source:
         return True
     # Has no file extension → probably a concept label, not a real file
     if "." not in source.split("/")[-1]:
         return True
     return False
+
+
+def _is_contains_only_ast_node(G: nx.Graph, node_id: str) -> bool:
+    """AST declarations (type aliases, enum members, local consts, JSON keys)
+    whose only edge is the structural `contains` from their declaring file are
+    working as designed, not documentation gaps (#4205)."""
+    from graphify.build import _is_ast_tier
+    attrs = G.nodes[node_id]
+    if not _is_ast_tier(attrs):
+        return False
+    if G.degree(node_id) != 1:
+        return False
+    edges = list(G.edges(node_id, data=True))
+    return len(edges) == 1 and edges[0][2].get("relation") == "contains"
 
 
 from graphify.detect import CODE_EXTENSIONS, DOC_EXTENSIONS, PAPER_EXTENSIONS, IMAGE_EXTENSIONS
@@ -196,8 +242,19 @@ def _file_category(path: str) -> str:
 
 
 def _top_level_dir(path: str) -> str:
-    """Return the first path component - used to detect cross-repo edges."""
-    return path.split("/")[0] if "/" in path else path
+    """Return the first path component - used to detect cross-repo edges.
+
+    A path with no "/" is a file at the scan root, so its top-level directory
+    is the root itself ("."), not the filename: otherwise every pair of
+    root-level files would look like it crosses repos/directories. "." keeps
+    root files distinct from an absolute path outside the root, whose first
+    component is "". Backslashes and a leading "./" are normalised first,
+    since a graph.json loaded without build_from_json can still carry them.
+    """
+    path = path.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path.split("/")[0] if "/" in path else "."
 
 
 def _surprise_score(
@@ -245,8 +302,12 @@ def _surprise_score(
         score += 2
         reasons.append(f"crosses file types ({cat_u} ↔ {cat_v})")
 
-    # 3. Cross-repo bonus - different top-level directory
-    if _top_level_dir(u_source) != _top_level_dir(v_source) and not _suppress_structural:
+    # 3. Cross-repo bonus - different top-level directory. merge-graphs /
+    # global add keep source_file repo-relative and tag nodes with `repo`, so
+    # the repo is part of the key (absent on a single-repo graph).
+    top_u = (G.nodes[u].get("repo"), _top_level_dir(u_source))
+    top_v = (G.nodes[v].get("repo"), _top_level_dir(v_source))
+    if top_u != top_v and not _suppress_structural:
         score += 2
         reasons.append("connects across different repos/directories")
 
@@ -349,6 +410,8 @@ def _cross_community_surprises(
 
     Falls back to high-betweenness edges if no community info is provided.
     """
+    if top_n <= 0:
+        return []
     if not communities:
         # No community info - use edge betweenness centrality
         if G.number_of_edges() == 0:
@@ -359,18 +422,22 @@ def _cross_community_surprises(
         top_edges = sorted(betweenness.items(), key=lambda x: x[1], reverse=True)[:top_n]
         result = []
         for (u, v), score in top_edges:
-            data = edge_data(G, u, v)
-            result.append({
-                "source": G.nodes[u].get("label", u),
-                "target": G.nodes[v].get("label", v),
-                "source_files": [
-                    G.nodes[u].get("source_file", ""),
-                    G.nodes[v].get("source_file", ""),
-                ],
-                "confidence": data.get("confidence", "EXTRACTED"),
-                "relation": data.get("relation", ""),
-                "note": f"Bridges graph structure (betweenness={score:.3f})",
-            })
+            for data in edge_datas(G, u, v):
+                result.append({
+                    "source": G.nodes[u].get("label", u),
+                    "target": G.nodes[v].get("label", v),
+                    "source_files": [
+                        G.nodes[u].get("source_file", ""),
+                        G.nodes[v].get("source_file", ""),
+                    ],
+                    "confidence": data.get("confidence", "EXTRACTED"),
+                    "relation": data.get("relation", ""),
+                    "note": f"Bridges graph structure (betweenness={score:.3f})",
+                })
+                if len(result) >= top_n:
+                    break
+            if len(result) >= top_n:
+                break
         return result
 
     # Build node → community map
@@ -425,6 +492,83 @@ def _cross_community_surprises(
     return deduped[:top_n]
 
 
+# networkx 3.5 changed how sampled betweenness scores are rescaled.
+_NETWORKX_RESCALES_SAMPLES_BY_SOURCE = tuple(int(p) for p in re.findall(r"\d+", nx.__version__)[:2]) >= (3, 5)
+
+
+def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, float]:
+    """The scores of ``nx.betweenness_centrality(G, k=k, seed=seed)``, bit for bit.
+
+    Unweighted, normalized and without endpoints, the only form used here. networkx
+    keeps the search state in dicts keyed by node id and rebuilds the path counts and
+    predecessor lists over the whole graph for each source. This numbers the nodes
+    once, keeps the same state in lists, and resets only the entries a source reached.
+    The search order, the accumulation order and the rescale for sampled sources
+    follow networkx 3.5 and later. Older networkx rescaled sampled scores differently,
+    so there this returns networkx's own result.
+    """
+    if not _NETWORKX_RESCALES_SAMPLES_BY_SOURCE:
+        return nx.betweenness_centrality(G, k=k, seed=seed)
+    if k is not None and k <= 1:
+        # A single sampled source can't be rescaled (the per-source factor divides
+        # by k-1). Defer to networkx, which handles it. suggest_questions never
+        # passes k <= 1; this only guards direct callers of the helper.
+        return nx.betweenness_centrality(G, k=k, seed=seed)
+    nodes = list(G)
+    n = len(nodes)
+    if k == n:
+        k = None
+    index = {node: i for i, node in enumerate(nodes)}
+    neighbors = [[index[w] for w in G[v]] for v in nodes]
+    sources = range(n) if k is None else [index[v] for v in random.Random(seed).sample(nodes, k)]
+    scores = [0.0] * n
+    dist = [-1] * n
+    sigma = [0.0] * n  # number of shortest paths from the source
+    delta = [0.0] * n
+    preds: list[list[int]] = [[] for _ in range(n)]
+    for s in sources:
+        dist[s] = 0
+        sigma[s] = 1.0
+        order = [s]  # the breadth-first queue, which is also the visit order
+        i = 0
+        while i < len(order):
+            v = order[i]
+            i += 1
+            next_dist = dist[v] + 1
+            sigma_v = sigma[v]
+            for w in neighbors[v]:
+                if dist[w] < 0:
+                    dist[w] = next_dist
+                    order.append(w)
+                elif dist[w] != next_dist:
+                    continue
+                sigma[w] += sigma_v
+                preds[w].append(v)
+        for w in reversed(order):
+            coeff = (1 + delta[w]) / sigma[w]
+            for v in preds[w]:
+                delta[v] += sigma[v] * coeff
+            if w != s:
+                scores[w] += delta[w]
+        for v in order:
+            dist[v] = -1
+            sigma[v] = delta[v] = 0.0
+            preds[v] = []
+    targets = n - 1  # a path through a node cannot end at that node
+    if targets >= 2:
+        if k is None:
+            scale = 1 / (targets * (targets - 1))
+            scores = [score * scale for score in scores]
+        else:
+            # A sampled source cannot lie on a path from itself.
+            source_scale = 1 / ((k - 1) * (targets - 1)) if k > 1 else math.nan
+            other_scale = 1 / (k * (targets - 1))
+            sampled = set(sources)
+            scores = [score * (source_scale if i in sampled else other_scale)
+                      for i, score in enumerate(scores)]
+    return dict(zip(nodes, scores))
+
+
 def suggest_questions(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -435,6 +579,9 @@ def suggest_questions(
     Generate questions the graph is uniquely positioned to answer.
     Based on: AMBIGUOUS edges, bridge nodes, underexplored god nodes, isolated nodes.
     Each question has a 'type', 'question', and 'why' field.
+    Interleave question types before applying top_n so an abundant early type
+    cannot crowd out later signals. Preserve the existing order within each type
+    and category generation order when the limit is smaller than the type count.
     """
     if community_labels:
         community_labels = {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
@@ -442,7 +589,11 @@ def suggest_questions(
     questions = []
     node_community = _node_community_map(communities)
 
-    # 1. AMBIGUOUS edges → unresolved relationship questions
+    # 1. AMBIGUOUS edges → unresolved relationship questions.
+    # Tagged ``low_confidence=True`` (#4199): the audit trail stays
+    # intact but downstream renderers (report.py) move these into a
+    # separate "Low-confidence Hints" section so they do not compete
+    # with EXTRACTED/INFERRED bridges in the main list.
     for u, v, data in G.edges(data=True):
         if data.get("confidence") == "AMBIGUOUS":
             ul = G.nodes[u].get("label", u)
@@ -452,12 +603,13 @@ def suggest_questions(
                 "type": "ambiguous_edge",
                 "question": f"What is the exact relationship between `{ul}` and `{vl}`?",
                 "why": f"Edge tagged AMBIGUOUS (relation: {relation}) - confidence is low.",
+                "low_confidence": True,
             })
 
     # 2. Bridge nodes (high betweenness) → cross-cutting concern questions
     if G.number_of_edges() > 0:
         k = min(100, G.number_of_nodes()) if G.number_of_nodes() > 1000 else None
-        betweenness = nx.betweenness_centrality(G, k=k, seed=42)
+        betweenness = _betweenness_centrality(G, k, seed=42)
         # Top bridge nodes that are NOT file-level hubs
         bridges = sorted(
             [(n, s) for n, s in betweenness.items()
@@ -516,14 +668,23 @@ def suggest_questions(
         if G.degree(n) <= 1
         and not _is_file_node(G, n)
         and not _is_concept_node(G, n)
+        and not _is_contains_only_ast_node(G, n)
         and G.nodes[n].get("file_type") != "rationale"
     ]
     if isolated:
+        has_semantic_layer = any(
+            G.nodes[n].get("file_type") in ("document", "paper", "image")
+            for n in G.nodes()
+        )
+        reason = (
+            "possible documentation gaps or missing edges" if has_semantic_layer
+            else "possible missing edges"
+        )
         labels = [G.nodes[n].get("label", n) for n in isolated[:3]]
         questions.append({
             "type": "isolated_nodes",
             "question": f"What connects {', '.join(f'`{l}`' for l in labels)} to the rest of the system?",
-            "why": f"{len(isolated)} weakly-connected nodes found - possible documentation gaps or missing edges.",
+            "why": f"{len(isolated)} weakly-connected nodes found - {reason}.",
         })
 
     # 5. Low-cohesion communities → structural questions
@@ -550,7 +711,16 @@ def suggest_questions(
             ),
         }]
 
-    return questions[:top_n]
+    from itertools import zip_longest
+
+    by_type: dict[str, list[dict]] = {}
+    for question in questions:
+        by_type.setdefault(question["type"], []).append(question)
+    diversified = [
+        question for row in zip_longest(*by_type.values())
+        for question in row if question is not None
+    ]
+    return diversified[:top_n]
 
 
 def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
@@ -580,42 +750,67 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
         for n in removed_node_ids
     ]
 
-    def edge_key(G: nx.Graph, u: str, v: str, data: dict) -> tuple:
+    def edge_key(G: nx.Graph, u, v, data: dict) -> tuple:
+        rel = data.get("relation", "")
         if G.is_directed():
-            return (u, v, data.get("relation", ""))
-        return (min(u, v), max(u, v), data.get("relation", ""))
+            return (u, v, rel)
+        if isinstance(u, str) and isinstance(v, str):
+            return (u, v, rel) if u <= v else (v, u, rel)
+        if (type(u).__name__, str(u)) <= (type(v).__name__, str(v)):
+            return (u, v, rel)
+        return (v, u, rel)
 
-    old_edge_keys = {
-        edge_key(G_old, u, v, d)
-        for u, v, d in G_old.edges(data=True)
+    def edge_dir(data: dict) -> tuple | None:
+        # Stored direction of an undirected edge (build_from_json, load_node_link_graph).
+        if "_src" in data and "_tgt" in data:
+            return (data["_src"], data["_tgt"])
+        return None
+
+    def _collect_edges(G: nx.Graph) -> tuple[dict[tuple, tuple | None], dict[tuple, list[tuple]]]:
+        dirs: dict[tuple, tuple | None] = {}
+        raw: dict[tuple, list[tuple]] = {}
+        for u, v, d in G.edges(data=True):
+            k = edge_key(G, u, v, d)
+            dirs[k] = edge_dir(d)
+            raw.setdefault(k, []).append((u, v, d))
+        return dirs, raw
+
+    old_edge_dirs, old_raw_edges = _collect_edges(G_old)
+    new_edge_dirs, new_raw_edges = _collect_edges(G_new)
+    old_edge_keys = set(old_edge_dirs)
+    new_edge_keys = set(new_edge_dirs)
+
+    # A reversed edge (a->b became b->a) keeps its undirected key. Report it as
+    # removed + added only when both snapshots carry _src/_tgt and they differ,
+    # so graphs without the markers diff exactly as before (#4067).
+    reversed_edge_keys = {
+        k for k in old_edge_keys & new_edge_keys
+        if old_edge_dirs[k] and new_edge_dirs[k] and old_edge_dirs[k] != new_edge_dirs[k]
     }
-    new_edge_keys = {
-        edge_key(G_new, u, v, d)
-        for u, v, d in G_new.edges(data=True)
-    }
+    added_edge_keys = (new_edge_keys - old_edge_keys) | reversed_edge_keys
+    removed_edge_keys = (old_edge_keys - new_edge_keys) | reversed_edge_keys
 
-    added_edge_keys = new_edge_keys - old_edge_keys
-    removed_edge_keys = old_edge_keys - new_edge_keys
+    new_edges_list = [
+        {
+            "source": d.get("_src", u),
+            "target": d.get("_tgt", v),
+            "relation": d.get("relation", ""),
+            "confidence": d.get("confidence", ""),
+        }
+        for k in added_edge_keys
+        for u, v, d in new_raw_edges[k]
+    ]
 
-    new_edges_list = []
-    for u, v, d in G_new.edges(data=True):
-        if edge_key(G_new, u, v, d) in added_edge_keys:
-            new_edges_list.append({
-                "source": u,
-                "target": v,
-                "relation": d.get("relation", ""),
-                "confidence": d.get("confidence", ""),
-            })
-
-    removed_edges_list = []
-    for u, v, d in G_old.edges(data=True):
-        if edge_key(G_old, u, v, d) in removed_edge_keys:
-            removed_edges_list.append({
-                "source": u,
-                "target": v,
-                "relation": d.get("relation", ""),
-                "confidence": d.get("confidence", ""),
-            })
+    removed_edges_list = [
+        {
+            "source": d.get("_src", u),
+            "target": d.get("_tgt", v),
+            "relation": d.get("relation", ""),
+            "confidence": d.get("confidence", ""),
+        }
+        for k in removed_edge_keys
+        for u, v, d in old_raw_edges[k]
+    ]
 
     parts = []
     if new_nodes_list:
@@ -644,9 +839,8 @@ def find_import_cycles(
 ) -> list[dict]:
     """Detect circular import dependencies at the file level.
 
-    Collapses symbol-level nodes to their parent file (using source_file attr
-    or 'contains' edges), builds a directed file-level graph from imports_from
-    edges, then finds simple cycles.
+    Collapses symbol-level nodes to their source files, builds a directed
+    graph from import and re-export edges, then finds simple cycles.
 
     Args:
         G: The full knowledge graph (may be undirected or directed).
@@ -661,10 +855,16 @@ def find_import_cycles(
           "why": "circular dependency"
         }
     """
+    if max_cycle_length < 1 or top_n < 1:
+        return []
+
     def _endpoint_source_file(node_id: str) -> str:
         attrs = G.nodes.get(node_id, {})
         src_file = attrs.get("source_file", "")
         return src_file if isinstance(src_file, str) else ""
+
+    if top_n <= 0 or max_cycle_length < 1:
+        return []
 
     # Step 1: Build a directed file-level graph from import/re-export edges.
     # IMPORTANT: resolve endpoints using source_file only; never infer from label/id.
@@ -677,7 +877,14 @@ def find_import_cycles(
 
         # Deferred `import(...)` edges are real dependencies but do not form a
         # hard file-level cycle, so they are excluded from cycle detection (#1241).
-        if data.get("deferred"):
+        # Type-only imports/re-exports (`import type` / `export type ... from`)
+        # are erased at compile time - a cycle that closes through one cannot
+        # exist at runtime (#3123). The edge itself stays in the graph.
+        forward = not data.get("deferred") and not data.get("type_only")
+        # An undirected build keeps one edge per file pair, so the other file's
+        # runtime import back is only a stamp on this edge (#4839).
+        reverse = bool(data.get("reverse_import"))
+        if not forward and not reverse:
             continue
 
         src_file_attr = data.get("source_file", "")
@@ -702,48 +909,58 @@ def find_import_cycles(
         if not tgt_file:
             continue
 
-        file_graph.add_edge(src_file_attr, tgt_file)
+        if forward:
+            file_graph.add_edge(src_file_attr, tgt_file)
+        if reverse:
+            file_graph.add_edge(tgt_file, src_file_attr)
 
-    if not file_graph.edges():
-        return []
+    from itertools import islice
 
-    # Step 2: Find simple cycles, bounded by length.
-    # Pass length_bound so networkx prunes during enumeration rather than
-    # enumerating all elementary cycles and post-filtering — avoids exponential
-    # blowup on dense graphs with many long cycles (#1196).
-    cycles: list[list[str]] = []
-    for cycle in nx.simple_cycles(file_graph, length_bound=max_cycle_length):
-        if len(cycle) <= max_cycle_length:
-            cycles.append(cycle)
-        if len(cycles) >= top_n * 10:
-            # Stop early to avoid combinatorial explosion
-            break
+    def cycles_by_length():
+        for node in nx.nodes_with_selfloops(file_graph):
+            yield [node]
+        if max_cycle_length >= 2:
+            for u, v in file_graph.edges():
+                if u < v and file_graph.has_edge(v, u):
+                    yield [u, v]
+        if max_cycle_length < 3:
+            return
 
-    # Step 3: Sort by length (shortest = tightest coupling), then deduplicate.
-    cycles.sort(key=len)
-
-    # Deduplicate rotations: normalize each cycle by starting from the
-    # lexicographically smallest element.
-    seen: set[tuple[str, ...]] = set()
-    unique_cycles: list[list[str]] = []
-    for cycle in cycles:
-        core = list(cycle)
-        if not core:
-            continue
-        min_idx = core.index(min(core))
-        normalized = tuple(core[min_idx:] + core[:min_idx])
-        if normalized not in seen:
-            seen.add(normalized)
-            unique_cycles.append(list(normalized))
-            if len(unique_cycles) >= top_n:
-                break
+        # NetworkX emits cycles in traversal order. Bound each pass by the
+        # requested length so no longer cycle consumes the output limit.
+        components = [file_graph.subgraph(nodes) for nodes in
+                      nx.strongly_connected_components(file_graph) if len(nodes) >= 3]
+        longest = min(max_cycle_length, max(map(len, components), default=0))
+        for length in range(3, longest + 1):
+            for component in components:
+                if len(component) >= length:
+                    for cycle in nx.simple_cycles(component, length_bound=length):
+                        if len(cycle) == length:
+                            yield cycle
 
     result: list[dict] = []
-    for cycle in unique_cycles:
+    for cycle in islice(cycles_by_length(), top_n):
+        # NetworkX emits each cycle once up to rotation. Start with its
+        # smallest filename for a stable display of the same cycle.
+        start = cycle.index(min(cycle))
         result.append({
-            "cycle": cycle,
+            "cycle": cycle[start:] + cycle[:start],
             "length": len(cycle),
             "why": "circular dependency",
         })
 
     return result
+
+
+def format_import_cycles_text(cycles: list[dict]) -> str:
+    """Format find_import_cycles() output into a human-readable summary."""
+    if not cycles:
+        return "No circular import dependencies detected."
+    from .security import sanitize_label
+
+    lines = [f"Import cycles ({len(cycles)} found):"]
+    for rank, entry in enumerate(cycles, 1):
+        chain = [sanitize_label(str(f)) for f in entry["cycle"]]
+        chain_str = " -> ".join([*chain, chain[0]])
+        lines.append(f"  {rank}. {chain_str} (length {entry['length']})")
+    return "\n".join(lines)
