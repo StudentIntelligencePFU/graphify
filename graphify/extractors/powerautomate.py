@@ -297,6 +297,36 @@ def _connection_labels(env_connections: dict[str, Any]) -> dict[str, str]:
     return labels
 
 
+# Every file `extract_powerautomate` reads besides `metadata.json` itself. The
+# result for a flow depends on all of them, but the AST cache is keyed by the
+# content of the file being extracted, so without this list a change to only a
+# sibling (typically the environment's `_connections.json` after a pull) served
+# the stale result forever — even through `--force` and a deleted manifest: the
+# flows kept 56 of their 111 `uses` edges after the catalogue was restored.
+# `graphify.cache` folds these into the cache key and `graphify.detect`
+# re-queues `metadata.json` when one of them changes. Keep in sync with the
+# reads below.
+_FLOW_DIR_DEPENDENCIES = ("definition.json", "connections.json")
+_ENV_DIR_DEPENDENCIES = ("_connections.json", "_drive_items.json")
+
+
+def cache_dependencies(path: Path) -> list[Path]:
+    """Sibling files whose content changes the extraction of `path`.
+
+    Non-empty only for a flow's `metadata.json` under `power-automate/`, the one
+    file that mints nodes; every other file returns `[]`. Paths are returned
+    whether or not they exist: a missing sibling is part of the state too.
+    """
+    path = Path(path)
+    if path.name.lower() != "metadata.json":
+        return []
+    if not any(part.lower() == "power-automate" for part in path.parts[:-1]):
+        return []
+    flow_dir = path.parent
+    return ([flow_dir / name for name in _FLOW_DIR_DEPENDENCIES]
+            + [flow_dir.parent / name for name in _ENV_DIR_DEPENDENCIES])
+
+
 def extract_powerautomate(path: Path, content: str | bytes | None = None) -> dict[str, Any]:
     """Extract a Flow node and its SQL/Connection/Solution edges from `metadata.json`.
 
