@@ -29,71 +29,101 @@ def _viz_node_limit() -> int:
     except ValueError:
         return MAX_NODES_FOR_VIZ
 
+def _load_learning_overlay(output_path: str, learning_overlay: dict | None) -> dict:
+    """Return the explicit overlay, or best-effort load the work-memory sidecar.
+
+    ``.graphify_learning.json`` lives next to ``graph.json`` and therefore next
+    to ``graph.html``.  Missing or unreadable sidecars yield ``{}`` so an
+    un-annotated render stays byte-identical to the pre-feature output.
+    """
+    if learning_overlay is not None:
+        return learning_overlay
+    try:
+        from graphify.reflect import load_learning_overlay as _llo
+        return _llo(Path(output_path))
+    except Exception:
+        return {}
+
 def _html_styles() -> str:
     return """<style>
+  :root {
+    --bg: #0f0f1a; --panel: #1a1a2e; --border: #2a2a4e; --input-border: #3a3a5e;
+    --text: #e0e0e0; --text-2: #aaa; --text-3: #ccc; --muted: #555; --count: #666;
+    --neighbor-border: #333; --node-label: #ffffff;
+  }
+  [data-theme="light"] {
+    --bg: #ffffff; --panel: #f8f9fa; --border: #d9dee5; --input-border: #c3cad4;
+    --text: #222222; --text-2: #666666; --text-3: #333333; --muted: #888888; --count: #777777;
+    --neighbor-border: #ccc; --node-label: #222222;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0f0f1a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; height: 100vh; overflow: hidden; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; height: 100vh; overflow: hidden; }
   #graph { flex: 1; }
-  #sidebar { width: 280px; background: #1a1a2e; border-left: 1px solid #2a2a4e; display: flex; flex-direction: column; overflow: hidden; }
-  #search-wrap { padding: 12px; border-bottom: 1px solid #2a2a4e; }
-  #search { width: 100%; background: #0f0f1a; border: 1px solid #3a3a5e; color: #e0e0e0; padding: 7px 10px; border-radius: 6px; font-size: 13px; outline: none; }
+  #sidebar { width: 280px; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  #search-wrap { padding: 12px; border-bottom: 1px solid var(--border); }
+  #search { width: 100%; background: var(--bg); border: 1px solid var(--input-border); color: var(--text); padding: 7px 10px; border-radius: 6px; font-size: 13px; outline: none; }
   #search:focus { border-color: #4E79A7; }
-  #search-results { max-height: 140px; overflow-y: auto; padding: 4px 12px; border-bottom: 1px solid #2a2a4e; display: none; }
+  #search-results { max-height: 140px; overflow-y: auto; padding: 4px 12px; border-bottom: 1px solid var(--border); display: none; }
   .search-item { padding: 4px 6px; cursor: pointer; border-radius: 4px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .search-item:hover { background: #2a2a4e; }
-  #info-panel { padding: 14px; border-bottom: 1px solid #2a2a4e; min-height: 140px; }
-  #info-panel h3 { font-size: 13px; color: #aaa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
-  #info-content { font-size: 13px; color: #ccc; line-height: 1.6; }
+  .search-item:hover { background: var(--border); }
+  #info-panel { padding: 14px; border-bottom: 1px solid var(--border); min-height: 140px; }
+  #info-panel h3 { font-size: 13px; color: var(--text-2); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+  #info-content { font-size: 13px; color: var(--text-3); line-height: 1.6; }
   #info-content .field { margin-bottom: 5px; }
-  #info-content .field b { color: #e0e0e0; }
-  #info-content .empty { color: #555; font-style: italic; }
-  .neighbor-link { display: block; padding: 2px 6px; margin: 2px 0; border-radius: 3px; cursor: pointer; border-left: 3px solid #333; }
-  .neighbor-link:hover { background: #2a2a4e; }
+  #info-content .field b { color: var(--text); }
+  #info-content .empty { color: var(--muted); font-style: italic; }
+  .neighbor-link { display: block; padding: 2px 6px; margin: 2px 0; border-radius: 3px; cursor: pointer; border-left: 3px solid var(--neighbor-border); }
+  .neighbor-link:hover { background: var(--border); }
   .neighbor-link > div { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #neighbors-list { max-height: 160px; overflow-y: auto; margin-top: 4px; }
   #legend-wrap { flex: 1; overflow-y: auto; padding: 12px; }
-  #legend-wrap h3 { font-size: 13px; color: #aaa; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
+  #legend-wrap h3 { font-size: 13px; color: var(--text-2); margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
-  .legend-item:hover { background: #2a2a4e; padding-left: 4px; }
+  .legend-item:hover { background: var(--border); padding-left: 4px; }
   .legend-item.dimmed { opacity: 0.35; }
+  .legend-grip { cursor: grab; color: inherit; background: transparent; border: 0; }
   .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
   .legend-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .legend-count { color: #666; font-size: 11px; }
-  #stats { padding: 10px 14px; border-top: 1px solid #2a2a4e; font-size: 11px; color: #555; }
+  .legend-count { color: var(--count); font-size: 11px; }
+  #stats { padding: 10px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
   #legend-controls { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 4px 0; }
-  #legend-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: #aaa; user-select: none; }
-  #legend-controls label:hover { color: #e0e0e0; }
-  .legend-cb, #select-all-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid #3a3a5e; border-radius: 3px; background: #0f0f1a; cursor: pointer; position: relative; flex-shrink: 0; }
+  #legend-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: var(--text-2); user-select: none; }
+  #legend-controls label:hover { color: var(--text); }
+  .legend-cb, #select-all-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid var(--input-border); border-radius: 3px; background: var(--bg); cursor: pointer; position: relative; flex-shrink: 0; }
   .legend-cb:checked, #select-all-cb:checked { background: #4E79A7; border-color: #4E79A7; }
   .legend-cb:checked::after, #select-all-cb:checked::after { content: ''; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
   #select-all-cb:indeterminate { background: #4E79A7; border-color: #4E79A7; }
   #select-all-cb:indeterminate::after { content: ''; position: absolute; left: 2px; top: 5px; width: 8px; height: 2px; background: #fff; border: none; transform: none; }
-  #patterns-wrap { padding: 12px; border-bottom: 1px solid #2a2a4e; }
-  #patterns-wrap h3 { font-size: 13px; color: #aaa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
-  .pattern-btn { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: #0f0f1a; border: 1px solid #3a3a5e; color: #ccc; padding: 7px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer; margin-bottom: 6px; transition: background .15s, border-color .15s; }
-  .pattern-btn:hover { background: #2a2a4e; border-color: #4E79A7; }
+  #patterns-wrap { padding: 12px; border-bottom: 1px solid var(--border); }
+  #patterns-wrap h3 { font-size: 13px; color: var(--text-2); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .pattern-btn { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: var(--bg); border: 1px solid var(--input-border); color: var(--text-3); padding: 7px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer; margin-bottom: 6px; transition: background .15s, border-color .15s; }
+  .pattern-btn:hover { background: var(--border); border-color: #4E79A7; }
   .pattern-btn.active { background: #24314f; border-color: #4E79A7; color: #fff; }
   .pattern-btn .pb-icon { flex-shrink: 0; }
-  .pattern-btn .pb-count { margin-left: auto; color: #666; font-size: 11px; }
-  #pattern-reset { background: transparent; border-style: dashed; color: #888; }
-  #subgroup-select { width: 100%; background: #0f0f1a; border: 1px solid #3a3a5e; color: #e0e0e0; padding: 6px 8px; border-radius: 6px; font-size: 12.5px; outline: none; margin-bottom: 10px; }
+  .pattern-btn .pb-count { margin-left: auto; color: var(--count); font-size: 11px; }
+  #pattern-reset { background: transparent; border-style: dashed; color: var(--muted); }
+  #subgroup-select { width: 100%; background: var(--bg); border: 1px solid var(--input-border); color: var(--text); padding: 6px 8px; border-radius: 6px; font-size: 12.5px; outline: none; margin-bottom: 10px; }
   #subgroup-select:focus { border-color: #4E79A7; }
   .lineage-trigger { display: block; width: 100%; margin-top: 10px; background: #24314f; border: 1px solid #4E79A7; color: #fff; padding: 7px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer; }
   .lineage-trigger:hover { background: #2d3d63; }
-  #lineage-wrap { display: none; flex: 1; flex-direction: column; overflow-y: auto; padding: 12px; border-top: 1px solid #2a2a4e; }
-  #lineage-wrap h3 { font-size: 13px; color: #aaa; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
-  #lineage-wrap h3 span { color: #e0e0e0; text-transform: none; letter-spacing: normal; }
-  #lineage-hint { font-size: 11px; color: #666; margin-bottom: 8px; line-height: 1.4; }
-  #lineage-exit-btn { display: block; width: 100%; margin-bottom: 10px; background: transparent; border: 1px dashed #888; color: #ccc; padding: 6px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
-  #lineage-exit-btn:hover { border-color: #4E79A7; color: #fff; }
-  .lineage-hop { display: flex; align-items: center; gap: 6px; padding: 4px 6px; margin: 2px 0; border-left: 3px solid #333; border-radius: 3px; cursor: pointer; }
-  .lineage-hop:hover { background: #2a2a4e; }
-  .lineage-hop-marker { flex-shrink: 0; color: #888; font-size: 10px; }
+  #lineage-wrap { display: none; flex: 1; flex-direction: column; overflow-y: auto; padding: 12px; border-top: 1px solid var(--border); }
+  #lineage-wrap h3 { font-size: 13px; color: var(--text-2); margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
+  #lineage-wrap h3 span { color: var(--text); text-transform: none; letter-spacing: normal; }
+  #lineage-hint { font-size: 11px; color: var(--count); margin-bottom: 8px; line-height: 1.4; }
+  #lineage-exit-btn { display: block; width: 100%; margin-bottom: 10px; background: transparent; border: 1px dashed var(--muted); color: var(--text-3); padding: 6px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+  #lineage-exit-btn:hover { border-color: #4E79A7; color: var(--text); }
+  .lineage-hop { display: flex; align-items: center; gap: 6px; padding: 4px 6px; margin: 2px 0; border-left: 3px solid var(--neighbor-border); border-radius: 3px; cursor: pointer; }
+  .lineage-hop:hover { background: var(--border); }
+  .lineage-hop-marker { flex-shrink: 0; color: var(--muted); font-size: 10px; }
   .lineage-hop-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-  .lineage-hop-dist { flex-shrink: 0; color: #666; font-size: 10px; }
-  #lineage-edges-title { margin-top: 10px; color: #aaa; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
-  .lineage-edge { padding: 4px 6px; margin: 2px 0; font-size: 11.5px; color: #bbb; border-radius: 3px; line-height: 1.5; }
+  .lineage-hop-dist { flex-shrink: 0; color: var(--count); font-size: 10px; }
+  #lineage-edges-title { margin-top: 10px; color: var(--text-2); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .lineage-edge { padding: 4px 6px; margin: 2px 0; font-size: 11.5px; color: var(--text-3); border-radius: 3px; line-height: 1.5; }
   .lineage-edge.filter { background: rgba(245, 158, 11, 0.12); border-left: 3px solid #f59e0b; color: #ffd699; }
+  #theme-wrap { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  #theme-wrap button { flex: 1; background: var(--bg); color: var(--text-2); border: 1px solid var(--input-border); border-radius: 4px; padding: 3px 0; font-size: 11px; cursor: pointer; }
+  #theme-wrap button:hover { color: var(--text); }
+  #theme-wrap button[aria-pressed="true"] { background: #4E79A7; border-color: #4E79A7; color: #fff; }
 </style>"""
 
 def _hyperedge_script(hyperedges_json: str) -> str:
@@ -125,7 +155,10 @@ function convexHull(pts) {{
 }}
 network.on('afterDrawing', function(ctx) {{
     hyperedges.forEach(h => {{
+        // Legend toggles only set `hidden` on nodes; getPositions() still
+        // returns them, so skip hidden members or their hull lingers.
         const positions = h.nodes
+            .filter(nid => {{ const n = nodesDS.get(nid); return n && n.hidden !== true; }})
             .map(nid => network.getPositions([nid])[nid])
             .filter(p => p !== undefined);
         if (positions.length < 2) return;
@@ -163,8 +196,66 @@ network.on('afterDrawing', function(ctx) {{
 }});
 </script>"""
 
+_LEGEND_ORDER_JS = """
+function enableLegendReordering(legend) {
+  const rows = Array.from(legend.children);
+  const key = 'graphify-legend-order:' + location.pathname;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved)) {
+      const remaining = new Map(rows.map(row => [row.dataset.community, row]));
+      for (const id of saved) {
+        if (remaining.has(id)) { legend.append(remaining.get(id)); remaining.delete(id); }
+      }
+      for (const row of remaining.values()) legend.append(row);
+    }
+  } catch (_) { /* Storage is optional for local HTML files. */ }
+  function move(row, before) {
+    legend.insertBefore(row, before);
+    const ids = Array.from(legend.children, item => item.dataset.community);
+    try { localStorage.setItem(key, JSON.stringify(ids)); } catch (_) {}
+  }
+  let dragged = null;
+  for (const row of rows) {
+    const grip = document.createElement('button');
+    grip.type = 'button';
+    grip.className = 'legend-grip';
+    grip.title = 'Drag to reorder, or use the up and down arrow keys';
+    grip.setAttribute('aria-label', 'Move ' + row.querySelector('.legend-label').textContent);
+    grip.textContent = '↕';
+    grip.draggable = true;
+    grip.addEventListener('click', event => event.stopPropagation());
+    grip.addEventListener('keydown', event => {
+      const up = event.key === 'ArrowUp', down = event.key === 'ArrowDown';
+      if (!up && !down) return;
+      event.preventDefault();
+      if (up && row.previousElementSibling) move(row, row.previousElementSibling);
+      if (down && row.nextElementSibling) move(row, row.nextElementSibling.nextElementSibling);
+      grip.focus();
+    });
+    grip.addEventListener('dragstart', event => {
+      dragged = row;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', row.dataset.community);
+    });
+    grip.addEventListener('dragend', () => { dragged = null; });
+    row.addEventListener('dragover', event => { if (dragged) event.preventDefault(); });
+    row.addEventListener('drop', event => {
+      if (!dragged || dragged === row) return;
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      move(dragged, event.clientY < rect.top + rect.height / 2 ? row : row.nextElementSibling);
+      dragged = null;
+    });
+    row.prepend(grip);
+  }
+}
+"""
+
+
 def _html_script(nodes_json: str, edges_json: str, legend_json: str) -> str:
     return f"""<script>
+{_LEGEND_ORDER_JS}
 const RAW_NODES = {nodes_json};
 const RAW_EDGES = {edges_json};
 const LEGEND = {legend_json};
@@ -175,11 +266,18 @@ function esc(s) {{
 }}
 
 // Build vis datasets
-const nodesDS = new vis.DataSet(RAW_NODES.map(n => ({{
+const nodesDS = new vis.DataSet(RAW_NODES.map((n, i) => ({{
   id: n.id, label: n.label, color: n.color, size: n.size,
   font: n.font, title: n.title,
-  _community: n.community, _community_name: n.community_name,
-  _source_file: n.source_file, _file_type: n.file_type, _degree: n.degree,
+  // Fermat/golden-angle spiral seed positions (#3699): spreading nodes out
+  // before physics runs keeps avoidOverlap from computing near-zero-distance
+  // repulsion that blows the BarnesHut recursion into a stack overflow on large
+  // graphs. `i` is the map index — physics still settles small graphs identically.
+  x: 30 * Math.sqrt(i) * Math.cos(i * 2.4),
+  y: 30 * Math.sqrt(i) * Math.sin(i * 2.4),
+  community: n.community, community_name: n.community_name,
+  source_file: n.source_file, file_type: n.file_type, degree: n.degree,
+  member_count: n.member_count,
 }})));
 
 const edgesDS = new vis.DataSet(RAW_EDGES.map((e, i) => ({{
@@ -227,6 +325,43 @@ const network = new vis.Network(container, {{ nodes: nodesDS, edges: edgesDS }},
   edges: {{ smooth: {{ type: 'continuous', roundness: 0.2 }}, selectionWidth: 3 }},
 }});
 
+// Theme toggle (#3894): Light / Dark / System, persisted in localStorage.
+const THEME_KEY = 'graphify-theme';
+const themeMQ = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+let themeLabelColor = '#ffffff';  // matches the per-node font color set in Python
+function themePref() {{
+  let p = null;
+  try {{ p = localStorage.getItem(THEME_KEY); }} catch (e) {{}}
+  return (p === 'light' || p === 'dark' || p === 'system') ? p : null;
+}}
+function applyTheme(pref) {{
+  const t = pref === 'light' ? 'light' : (pref === 'system' && themeMQ && themeMQ.matches) ? 'light' : 'dark';
+  const root = document.documentElement;
+  if (!root) return;
+  root.setAttribute('data-theme', t);
+  document.querySelectorAll('[data-theme-choice]').forEach(b => {{
+    b.setAttribute('aria-pressed', String(b.dataset.themeChoice === (pref || 'dark')));
+  }});
+  const labelColor = getComputedStyle(root).getPropertyValue('--node-label').trim();
+  if (labelColor && labelColor !== themeLabelColor) {{
+    themeLabelColor = labelColor;
+    nodesDS.update(nodesDS.get().map(n => ({{ id: n.id, font: Object.assign({{}}, n.font, {{ color: labelColor }}) }})));
+  }}
+}}
+document.querySelectorAll('[data-theme-choice]').forEach(b => {{
+  b.addEventListener('click', () => {{
+    const pref = b.dataset.themeChoice;
+    try {{ localStorage.setItem(THEME_KEY, pref); }} catch (e) {{}}
+    applyTheme(pref);
+  }});
+}});
+if (themeMQ) {{
+  const onSchemeChange = () => {{ if (themePref() === 'system') applyTheme('system'); }};
+  if (themeMQ.addEventListener) themeMQ.addEventListener('change', onSchemeChange);
+  else if (themeMQ.addListener) themeMQ.addListener(onSchemeChange);
+}}
+applyTheme(themePref());
+
 network.once('stabilizationIterationsDone', () => {{
   network.setOptions({{ physics: {{ enabled: false }} }});
 }});
@@ -253,15 +388,23 @@ function showInfo(nodeId) {{
            `<div>${{esc(nb ? nb.label : nid)}}</div>` +
            `<div style="font-size:11px;color:#888">${{relLine}}</div></span>`;
   }}).join('');
-  document.getElementById('info-content').innerHTML = `
-    <div class="field"><b>${{esc(n.label)}}</b></div>
-    <div class="field">Type: ${{esc(n._file_type || 'unknown')}}</div>
-    <div class="field">Community: ${{esc(n._community_name)}}</div>
-    <div class="field">Source: ${{esc(n._source_file || '-')}}</div>
-    <div class="field">Degree: ${{n._degree}}</div>
-    ${{edgeIds.length ? `<button class="lineage-trigger" data-nid="${{esc(nodeId)}}">&#128279; Trace lineage</button>` : ''}}
-    ${{edgeIds.length ? `<div class="field" style="margin-top:8px;color:#aaa;font-size:11px">Neighbors (${{edgeIds.length}})</div><div id="neighbors-list">${{neighborItems}}</div>` : ''}}
-  `;
+  const isMetaNode = !n.file_type && !n.source_file;
+  let html = `<div class="field"><b>${{esc(n.label)}}</b></div>`;
+  if (!isMetaNode) {{
+    html += `<div class="field">Type: ${{esc(n.file_type || 'unknown')}}</div>`;
+  }}
+  html += `<div class="field">Community: ${{esc(n.community_name || '')}}</div>`;
+  if (!isMetaNode) {{
+    html += `<div class="field">Source: ${{esc(n.source_file || '-')}}</div>`;
+  }} else if (n.member_count !== undefined && n.member_count !== null) {{
+    html += `<div class="field">Members: ${{esc(n.member_count)}}</div>`;
+  }}
+  html += `<div class="field">Degree: ${{n.degree}}</div>`;
+  if (edgeIds.length) {{
+    html += `<button class="lineage-trigger" data-nid="${{esc(nodeId)}}">&#128279; Trace lineage</button>`;
+    html += `<div class="field" style="margin-top:8px;color:var(--text-2);font-size:11px">Neighbors (${{edgeIds.length}})</div><div id="neighbors-list">${{neighborItems}}</div>`;
+  }}
+  document.getElementById('info-content').innerHTML = html;
 }}
 
 function focusNode(nodeId) {{
@@ -282,6 +425,52 @@ document.addEventListener('click', e => {{
   const el = e.target.closest('.neighbor-link');
   if (el && el.dataset.nid !== undefined) focusNode(el.dataset.nid);
 }});
+
+// Sidebar tooltips reuse vis-network's .vis-tooltip style and 100ms tooltipDelay.
+// Names get one only when CSS ellipsis truncates them (the full text is still in
+// the DOM); counts always get one, to say what the number is. Text is set with
+// textContent only (labels are untrusted). Delegated on document so rows rebuilt
+// later (search results, showInfo()) are covered.
+const sidebarTip = document.createElement('div');
+sidebarTip.className = 'vis-tooltip';
+sidebarTip.style.cssText = 'white-space: normal; max-width: 360px; overflow-wrap: break-word;';
+document.body.appendChild(sidebarTip);
+let sidebarTipTimer = null;
+let sidebarTipEl = null;    // element whose text the tooltip shows
+let sidebarTipZone = null;  // element the pointer must leave to hide it
+function hideSidebarTip() {{
+  clearTimeout(sidebarTipTimer);
+  sidebarTip.style.visibility = 'hidden';
+  sidebarTip.textContent = '';
+  sidebarTipEl = sidebarTipZone = null;
+}}
+document.addEventListener('mouseover', e => {{
+  const zone = e.target.closest && e.target.closest('.legend-count, .legend-item, .search-item, .neighbor-link');
+  // Anywhere on a legend row except its count (dot, checkbox, gaps, padding)
+  // stands for the row's name, so moving within the row never re-triggers it.
+  const el = zone && zone.classList.contains('legend-item') ? zone.querySelector('.legend-label') : zone;
+  if (!el || el === sidebarTipEl) return;
+  hideSidebarTip();
+  const isCount = el.classList.contains('legend-count');
+  if (!isCount && el.scrollWidth <= el.clientWidth) return;
+  const text = isCount ? `${{el.textContent}} ${{el.textContent === '1' ? 'node' : 'nodes'}}` : el.textContent;
+  sidebarTipEl = el;
+  sidebarTipZone = zone;
+  const x = e.clientX, y = e.clientY;
+  sidebarTipTimer = setTimeout(() => {{
+    sidebarTip.textContent = text;
+    sidebarTip.style.left = sidebarTip.style.top = '0px';  // measure at full max-width
+    sidebarTip.style.visibility = 'visible';
+    const w = sidebarTip.offsetWidth, h = sidebarTip.offsetHeight;
+    sidebarTip.style.left = Math.max(4, Math.min(x + 12, window.innerWidth - w - 4)) + 'px';
+    sidebarTip.style.top = (y + 16 + h > window.innerHeight ? Math.max(4, y - h - 8) : y + 16) + 'px';
+  }}, 100);
+}});
+document.addEventListener('mouseout', e => {{
+  if (sidebarTipZone && !sidebarTipZone.contains(e.relatedTarget)) hideSidebarTip();
+}});
+// A click rebuilds or hides the row (showInfo(), search pick) without a mouseout.
+document.addEventListener('mousedown', hideSidebarTip);
 
 // Track hovered node — hover detection is more reliable than click params
 let hoveredNodeId = null;
@@ -367,6 +556,7 @@ const legendEl = document.getElementById('legend');
 LEGEND.forEach(c => {{
   const item = document.createElement('div');
   item.className = 'legend-item';
+  item.dataset.community = String(c.cid);
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.className = 'legend-cb';
@@ -397,6 +587,7 @@ LEGEND.forEach(c => {{
   }};
   legendEl.appendChild(item);
 }});
+enableLegendReordering(legendEl);
 </script>"""
 
 
@@ -861,6 +1052,11 @@ def to_html(
 
     If node_limit is set and the graph exceeds it, automatically builds an
     aggregated community-level meta-graph instead of raising ValueError.
+    Without an explicit node_limit, a graph above the effective limit (the
+    env override or MAX_NODES_FOR_VIZ) raises ValueError instead.
+    When the graph is above the vis-network comfort threshold but still within
+    the requested limit, a self-contained Canvas renderer is used instead of
+    the force-simulation view (see ``html_large``).
 
     Returns True when the output was written. Returns False when an aggregated
     view would contain fewer than two communities and is intentionally skipped.
@@ -926,6 +1122,25 @@ def to_html(
             f"or reduce input size."
         )
 
+    # Above the vis-network comfort zone, use the Canvas renderer instead of
+    # feeding 20k+ nodes and 50k edges into a browser-side force simulation.
+    # This branch is reached when the effective limit allows node-level output:
+    # an explicit --node-limit from the CLI (its default of 5000 aggregates
+    # instead) or a larger GRAPHIFY_VIZ_NODE_LIMIT.  A bare node_limit=None
+    # above the effective limit raises earlier rather than aggregating.
+    if G.number_of_nodes() > MAX_NODES_FOR_VIZ:
+        from graphify.exporters.html_large import to_large_html
+        written = to_large_html(
+            G,
+            communities,
+            output_path,
+            community_labels=community_labels,
+            member_counts=member_counts,
+            learning_overlay=_load_learning_overlay(output_path, learning_overlay),
+            title=_html_document_title(output_path),
+        )
+        return bool(written)
+
     node_community = _node_community_map(communities)
     degree = dict(G.degree())
     max_deg = max(degree.values(), default=1) or 1
@@ -935,13 +1150,7 @@ def to_html(
     # best-effort from the sibling .graphify_learning.json next to the output
     # graph.html (which lives beside graph.json). Empty/missing => no learning
     # fields, so the un-annotated render is byte-identical to pre-feature.
-    if learning_overlay is None:
-        learning_overlay = {}
-        try:
-            from graphify.reflect import load_learning_overlay as _llo
-            learning_overlay = _llo(Path(output_path))
-        except Exception:
-            learning_overlay = {}
+    learning_overlay = _load_learning_overlay(output_path, learning_overlay)
     # Status -> ring color. preferred=green, contested=amber. Tentative gets no
     # ring (it's not yet trustworthy enough to highlight in the map).
     _RING = {"preferred": "#22c55e", "contested": "#f59e0b"}
@@ -967,13 +1176,24 @@ def to_html(
             "color": {"background": color, "border": color, "highlight": {"background": "#ffffff", "border": color}},
             "size": round(size, 1),
             "font": {"size": font_size, "color": "#ffffff"},
-            "title": _html.escape(label),
+            # Tooltip `title` is a STRING, which vis-network renders via
+            # Popup.setText -> `frame.innerText = t` (verified in the pinned
+            # 9.1.6 bundle: the only non-Element branch is innerText, and the
+            # bundle has zero `innerHTML = <var>` sinks). So raw special chars
+            # are shown literally and must NOT be html-escaped here or the user
+            # sees `&amp;`/`&lt;` in the tooltip (#3664/#3686). This is the
+            # #1838 stored-XSS boundary: never pass an HTMLElement as `title`,
+            # and do not change the vis-network pin below without re-checking
+            # Popup rendering (the test_export version-pin guard enforces this).
+            "title": label,
             "community": cid,
             "community_name": sanitize_label((community_labels or {}).get(cid, f"Community {cid}")),
             "source_file": sanitize_label(str(data.get("source_file") or "")),
             "file_type": data.get("file_type", ""),
             "degree": deg,
         }
+        if member_counts:
+            node["member_count"] = member_counts.get(cid, len(communities.get(cid, [])))
         # Conditional learning fields — only present for annotated nodes, so
         # un-annotated output keeps the exact pre-feature node dict shape.
         entry = learning_overlay.get(str(node_id)) if learning_overlay else None
@@ -1003,7 +1223,7 @@ def to_html(
                 lesson = f"Lesson: {status} ({entry.get('uses', 0)} useful)"
             if stale:
                 lesson += " [code changed — re-verify]"
-            node["title"] = _html.escape(label) + "\n" + _html.escape(sanitize_label(lesson))
+            node["title"] = f"{label}\n{sanitize_label(lesson)}"
         vis_nodes.append(node)
 
     # Build edges list. Restore original edge direction from _src/_tgt
@@ -1022,15 +1242,15 @@ def to_html(
         # PowerAutomate flow's SQL read fusing with a semantic model's table,
         # on into a report visual) means opening each source file by hand.
         context = sanitize_label(str(data.get("context") or ""))
-        title = f"{relation} [{confidence}]"
-        if context:
-            title += f"\n{context}"
         vis_edges.append({
             "from": true_src,
             "to": true_tgt,
             "label": relation,
             "context": context,
-            "title": _html.escape(title),
+            # A plain string rendered via innerText (see the node `title` note
+            # above): sanitized, never html-escaped (#3664). sanitize_label strips
+            # control characters, so the context line is joined after it.
+            "title": sanitize_label(f"{relation} [{confidence}]") + (f"\n{context}" if context else ""),
             "dashes": confidence != "EXTRACTED",
             "width": 2 if confidence == "EXTRACTED" else 1,
             "color": {"opacity": 0.7 if confidence == "EXTRACTED" else 0.35},
@@ -1045,9 +1265,13 @@ def to_html(
         n = member_counts.get(cid, len(communities.get(cid, []))) if member_counts else len(communities.get(cid, []))
         legend_data.append({"cid": cid, "color": color, "label": lbl, "count": n})
 
-    # Escape </script> sequences so embedded JSON cannot break out of the script tag
+    # Escape every `<` as < so embedded JSON cannot break out of the <script>
+    # element. Escaping only `</` is not enough: an unclosed `<!--` then a later
+    # `<script` in a label drive the HTML tokenizer into script-data-double-escaped
+    # state, where the real `</script>` no longer closes the tag and the page goes
+    # blank (#4124). `<` round-trips through JSON.parse, so labels render unchanged.
     def _js_safe(obj) -> str:
-        return json.dumps(obj).replace("</", "<\\/")
+        return json.dumps(obj).replace("<", "\\u003c")
 
     nodes_json = _js_safe(vis_nodes)
     edges_json = _js_safe(vis_edges)
@@ -1100,10 +1324,27 @@ def to_html(
         integrity="sha384-Ux6phic9PEHJ38YtrijhkzyJ8yQlH8i/+buBR8s3mAZOJrP1gwyvAcIYl3GWtpX1"
         crossorigin="anonymous"></script>
 {_html_styles()}
+<script id="graphify-theme-init">
+// Apply the saved theme before first paint (#3894). No saved choice keeps the
+// historical dark look; "system" follows prefers-color-scheme.
+(function () {{
+  var pref = null;
+  try {{ pref = localStorage.getItem('graphify-theme'); }} catch (e) {{}}
+  var t = pref === 'light' ? 'light'
+    : pref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light'
+    : 'dark';
+  document.documentElement.setAttribute('data-theme', t);
+}})();
+</script>
 </head>
 <body>
 <div id="graph"></div>
 <div id="sidebar">
+  <div id="theme-wrap" role="group" aria-label="Theme">
+    <button type="button" data-theme-choice="light">Light</button>
+    <button type="button" data-theme-choice="dark">Dark</button>
+    <button type="button" data-theme-choice="system">System</button>
+  </div>
   <div id="search-wrap">
     <input id="search" type="text" placeholder="Search nodes..." autocomplete="off">
     <div id="search-results"></div>
